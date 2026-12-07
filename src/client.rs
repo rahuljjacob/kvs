@@ -1,7 +1,7 @@
 use crate::shared::{CommandSerialized, Get, Response, Result, Rm, Set};
 use failure::err_msg;
 use std::{
-    io::{BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     net::TcpStream,
 };
 
@@ -51,15 +51,16 @@ impl KvsClient {
         let mut reader = BufReader::new(&connection);
 
         serde_json::to_writer(&mut writer, &command)?;
+        writer.write_all(b"\n")?;
         writer.flush()?;
 
-        let message: Response = serde_json::Deserializer::from_reader(&mut reader)
-            .into_iter::<Response>()
-            .next()
-            .ok_or_else(|| {
-                failure::format_err!("connection closed before a response was received")
-            })??;
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(failure::format_err!(
+                "connection closed before a response was received"
+            ));
+        }
 
-        Ok(message)
+        Ok(serde_json::from_str(&line)?)
     }
 }

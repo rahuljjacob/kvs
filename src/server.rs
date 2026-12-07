@@ -2,7 +2,7 @@ use crate::shared::Response;
 pub use crate::shared::{CommandSerialized, Get, Result, Rm, Set};
 use crate::thread_pool::ThreadPool;
 use slog::{Logger, error};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::Ordering;
 use std::{
     net::{TcpListener, TcpStream},
@@ -82,11 +82,14 @@ impl ShutdownHandle {
 }
 
 fn handle_request<E: KvsEngine>(engine: E, connection: TcpStream) -> Result<()> {
-    let reader = BufReader::new(&connection);
-    let command: CommandSerialized = serde_json::Deserializer::from_reader(reader)
-        .into_iter::<CommandSerialized>()
-        .next()
-        .ok_or_else(|| failure::format_err!("connection closed before a request was received"))??;
+    let mut reader = BufReader::new(&connection);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Err(failure::format_err!(
+            "connection closed before a request was received"
+        ));
+    }
+    let command: CommandSerialized = serde_json::from_str(&line)?;
 
     let mut writer = BufWriter::new(&connection);
 
@@ -139,6 +142,7 @@ fn handle_request<E: KvsEngine>(engine: E, connection: TcpStream) -> Result<()> 
         }
     };
 
+    writer.write_all(b"\n")?;
     writer.flush()?;
     Ok(())
 }
