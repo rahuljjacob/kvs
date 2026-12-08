@@ -1,9 +1,7 @@
 use crate::shared::{CommandSerialized, Get, Response, Result, Rm, Set};
 use failure::err_msg;
-use std::{
-    io::{BufRead, BufReader, BufWriter, Write},
-    net::TcpStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 
 pub struct KvsClient {
     addr: String,
@@ -14,8 +12,8 @@ impl KvsClient {
         KvsClient { addr }
     }
 
-    pub fn rm(&self, key: String) -> Result<()> {
-        match self.request(CommandSerialized::Rm(Rm { key })) {
+    pub async fn rm(&self, key: String) -> Result<()> {
+        match self.request(CommandSerialized::Rm(Rm { key })).await {
             Ok(response) => match response {
                 Response::RmResp(result) => result.map_err(err_msg),
                 _ => Err(err_msg("Invalid Response")),
@@ -24,8 +22,11 @@ impl KvsClient {
         }
     }
 
-    pub fn set(&self, key: String, value: String) -> Result<()> {
-        match self.request(CommandSerialized::Set(Set { key, value })) {
+    pub async fn set(&self, key: String, value: String) -> Result<()> {
+        match self
+            .request(CommandSerialized::Set(Set { key, value }))
+            .await
+        {
             Ok(response) => match response {
                 Response::SetResp(result) => result.map_err(err_msg),
                 _ => Err(err_msg("Invalid Response")),
@@ -34,8 +35,8 @@ impl KvsClient {
         }
     }
 
-    pub fn get(&self, key: String) -> Result<Option<String>> {
-        match self.request(CommandSerialized::Get(Get { key })) {
+    pub async fn get(&self, key: String) -> Result<Option<String>> {
+        match self.request(CommandSerialized::Get(Get { key })).await {
             Ok(response) => match response {
                 Response::GetResp(result) => result.map_err(err_msg),
                 _ => Err(err_msg("Invalid Response")),
@@ -44,18 +45,19 @@ impl KvsClient {
         }
     }
 
-    fn request(&self, command: CommandSerialized) -> Result<Response> {
-        let connection = TcpStream::connect(&self.addr)?;
+    async fn request(&self, command: CommandSerialized) -> Result<Response> {
+        let mut connection = TcpStream::connect(&self.addr).await?;
 
-        let mut writer = BufWriter::new(&connection);
-        let mut reader = BufReader::new(&connection);
+        let (read_half, mut write_half) = connection.split();
 
-        serde_json::to_writer(&mut writer, &command)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        let mut buf = serde_json::to_vec(&command)?;
+        buf.push(b'\n');
+        write_half.write_all(&buf).await?;
+
+        let mut reader = BufReader::new(read_half);
 
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_line(&mut line).await? == 0 {
             return Err(failure::format_err!(
                 "connection closed before a response was received"
             ));
