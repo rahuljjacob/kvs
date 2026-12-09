@@ -1,3 +1,4 @@
+use crate::engines::KvsEngine;
 use crate::shared::Response;
 pub use crate::shared::{CommandSerialized, Get, Result, Rm, Set};
 use crate::thread_pool::ThreadPool;
@@ -20,14 +21,6 @@ pub struct KvsServer<E: KvsEngine, P: ThreadPool> {
 pub struct ShutdownHandle {
     pub addr: String,
     pub shutdown: Arc<AtomicBool>,
-}
-
-pub trait KvsEngine: Clone + Send + 'static {
-    fn get(&self, key: String) -> Result<Option<String>>;
-
-    fn set(&self, key: String, value: String) -> Result<()>;
-
-    fn remove(&self, key: String) -> Result<()>;
 }
 
 impl<E: KvsEngine, P: ThreadPool> KvsServer<E, P> {
