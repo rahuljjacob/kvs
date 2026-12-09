@@ -8,7 +8,7 @@ pub use self::naive::NaiveThreadPool;
 pub use self::rayon::RayonThreadPool;
 pub use self::shared_queue::SharedQueueThreadPool;
 
-pub trait ThreadPool {
+pub trait ThreadPool: Sync + Send + Clone + 'static {
     fn new(threads: u32) -> Result<Self>
     where
         Self: Sized;

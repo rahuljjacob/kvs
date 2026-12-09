@@ -2,6 +2,7 @@ use super::ThreadPool;
 use crate::Result;
 use std::thread;
 
+#[derive(Clone)]
 pub struct NaiveThreadPool {}
 
 impl ThreadPool for NaiveThreadPool {

@@ -12,6 +12,7 @@ struct Worker {
     receiver: Receiver<ThreadPoolMessage>,
 }
 
+#[derive(Clone)]
 pub struct SharedQueueThreadPool {
     sender: Sender<ThreadPoolMessage>,
 }

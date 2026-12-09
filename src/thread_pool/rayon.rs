@@ -1,9 +1,11 @@
 use super::ThreadPool;
 use crate::Result;
 use rayon;
+use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct RayonThreadPool {
-    pool: rayon::ThreadPool,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 impl ThreadPool for RayonThreadPool {
@@ -14,7 +16,9 @@ impl ThreadPool for RayonThreadPool {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads as usize)
             .build()?;
-        Ok(RayonThreadPool { pool })
+        Ok(RayonThreadPool {
+            pool: Arc::new(pool),
+        })
     }
 
     fn spawn<F>(&self, job: F)
