@@ -1,20 +1,16 @@
 use crate::engines::KvsEngine;
 use crate::shared::Response;
 pub use crate::shared::{CommandSerialized, Get, Result, Rm, Set};
-use crate::thread_pool::ThreadPool;
 use slog::{Logger, error};
-use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::Ordering;
-use std::{
-    net::{TcpListener, TcpStream},
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::sync::{Arc, atomic::AtomicBool};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
-pub struct KvsServer<E: KvsEngine, P: ThreadPool> {
+pub struct KvsServer<E: KvsEngine> {
     pub addr: String,
     pub engine: E,
     pub logger: Logger,
-    pub thread_pool: P,
     pub shutdown: Arc<AtomicBool>,
 }
 
@@ -23,30 +19,30 @@ pub struct ShutdownHandle {
     pub shutdown: Arc<AtomicBool>,
 }
 
-impl<E: KvsEngine, P: ThreadPool> KvsServer<E, P> {
-    pub fn new(addr: String, engine: E, logger: Logger, thread_pool: P) -> Self {
+impl<E: KvsEngine> KvsServer<E> {
+    pub fn new(addr: String, engine: E, logger: Logger) -> Self {
         KvsServer {
             addr,
             engine,
             logger,
-            thread_pool,
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn request_loop(&self) -> Result<()> {
-        let listener = TcpListener::bind(&self.addr)?;
+    pub async fn request_loop(&self) -> Result<()> {
+        let listener = TcpListener::bind(&self.addr).await?;
 
-        for stream in listener.incoming() {
+        loop {
+            let stream = listener.accept().await;
             if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
             match stream {
-                Ok(connection) => {
+                Ok((connection, _addr)) => {
                     let engine = self.engine.clone();
                     let logger = self.logger.clone();
-                    self.thread_pool.spawn(move || {
-                        if let Err(e) = handle_request(engine, connection) {
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_request(engine, connection).await {
                             error!(logger, "Request Failed to execute"; "err" => e.to_string())
                         }
                     });
@@ -69,73 +65,37 @@ impl<E: KvsEngine, P: ThreadPool> KvsServer<E, P> {
 impl ShutdownHandle {
     pub fn shutdown_server(self) -> Result<()> {
         self.shutdown.store(true, Ordering::Release);
-        let _connection = TcpStream::connect(&self.addr)?;
+        let _connection = std::net::TcpStream::connect(&self.addr)?;
         Ok(())
     }
 }
 
-fn handle_request<E: KvsEngine>(engine: E, connection: TcpStream) -> Result<()> {
-    let mut reader = BufReader::new(&connection);
+async fn handle_request<E: KvsEngine>(engine: E, mut connection: TcpStream) -> Result<()> {
+    let (read_half, mut write_half) = connection.split();
+    let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
+    if reader.read_line(&mut line).await? == 0 {
         return Err(failure::format_err!(
             "connection closed before a request was received"
         ));
     }
     let command: CommandSerialized = serde_json::from_str(&line)?;
 
-    let mut writer = BufWriter::new(&connection);
-
-    match command {
+    let response = match command {
         CommandSerialized::Get(Get { key }) => {
-            let res = engine.get(key);
-            match res {
-                Ok(val) => {
-                    match val {
-                        Some(value) => {
-                            serde_json::to_writer(
-                                &mut writer,
-                                &Response::GetResp(Ok(Some(value))),
-                            )?;
-                        }
-                        None => {
-                            // Send Key not found : String
-                            serde_json::to_writer(&mut writer, &Response::GetResp(Ok(None)))?;
-                        }
-                    }
-                }
-                Err(e) => {
-                    serde_json::to_writer(&mut writer, &Response::GetResp(Err(e.to_string())))?;
-                }
-            }
+            Response::GetResp(engine.get(key).await.map_err(|e| e.to_string()))
         }
         CommandSerialized::Set(Set { key, value }) => {
-            let res = engine.set(key, value);
-            match res {
-                Ok(()) => {
-                    let response = Response::SetResp(Ok(()));
-                    serde_json::to_writer(&mut writer, &response)?;
-                }
-                Err(e) => {
-                    serde_json::to_writer(&mut writer, &Response::SetResp(Err(e.to_string())))?;
-                }
-            }
+            Response::SetResp(engine.set(key, value).await.map_err(|e| e.to_string()))
         }
         CommandSerialized::Rm(Rm { key }) => {
-            let res = engine.remove(key);
-            match res {
-                Ok(()) => {
-                    let response = Response::RmResp(Ok(()));
-                    serde_json::to_writer(&mut writer, &response)?;
-                }
-                Err(e) => {
-                    serde_json::to_writer(&mut writer, &Response::RmResp(Err(e.to_string())))?;
-                }
-            }
+            Response::RmResp(engine.remove(key).await.map_err(|e| e.to_string()))
         }
     };
 
-    writer.write_all(b"\n")?;
-    writer.flush()?;
+    let mut buf = serde_json::to_vec(&response)?;
+    buf.push(b'\n');
+    write_half.write_all(&buf).await?;
+    write_half.flush().await?;
     Ok(())
 }

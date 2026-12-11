@@ -4,6 +4,7 @@ use kvs::{KvStore, KvsServer, Result, SledKvsEngine};
 use slog::{Drain, info, o};
 use std::env;
 use std::path::Path;
+use tokio::runtime::Runtime;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -20,7 +21,8 @@ enum Engine {
     Sled,
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let decorator = slog_term::TermDecorator::new().stderr().build();
     let drain = slog_term::FullFormat::new(decorator).build().fuse();
     let drain = slog_async::Async::new(drain).build().fuse();
@@ -32,18 +34,18 @@ fn main() -> Result<()> {
 
     info!(&logger, "Starting Server"; "version" => env!("CARGO_PKG_VERSION"), "engine" => &args.engine.as_str(), "address" => &args.addr);
 
+    let threads = num_cpus::get() as u32;
     match args.engine {
         Engine::Kvs => {
-            let engine = KvStore::open(env::current_dir()?)?;
-            let thread_pool = SharedQueueThreadPool::new(num_cpus::get() as u32)?;
-            let kv_server = KvsServer::new(args.addr, engine, logger, thread_pool);
-            kv_server.request_loop()?
+            let engine = KvStore::<SharedQueueThreadPool>::open(env::current_dir()?, threads)?;
+            let kv_server = KvsServer::new(args.addr, engine, logger);
+            kv_server.request_loop().await?
         }
         Engine::Sled => {
-            let engine = SledKvsEngine::open(env::current_dir()?)?;
-            let thread_pool = SharedQueueThreadPool::new(num_cpus::get() as u32)?;
-            let kv_server = KvsServer::new(args.addr, engine, logger, thread_pool);
-            kv_server.request_loop()?
+            let engine =
+                SledKvsEngine::<SharedQueueThreadPool>::open(env::current_dir()?, threads)?;
+            let kv_server = KvsServer::new(args.addr, engine, logger);
+            kv_server.request_loop().await?
         }
     }
 

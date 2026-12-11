@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
+use tokio::runtime::Runtime;
 use tempfile::TempDir;
 
 // Common PORT
@@ -28,11 +29,12 @@ fn thread_counts() -> Vec<usize> {
 
 fn kvs_write(c: &mut Criterion) {
     let mut state = None;
+    let rt = Runtime::new().unwrap();
 
     c.bench_function("kvs_write", move |b| {
         let (_temp_dir, kv_store, key_value_map) = state.get_or_insert_with(|| {
             let temp_dir = TempDir::new().unwrap();
-            let kv_store = KvStore::open(temp_dir.path()).unwrap();
+            let kv_store = KvStore::<SharedQueueThreadPool>::open(temp_dir.path(), num_cpus::get() as u32).unwrap();
 
             let mut rng = rand::thread_rng();
 
@@ -51,7 +53,7 @@ fn kvs_write(c: &mut Criterion) {
 
         b.iter(|| {
             for (key, value) in key_value_map.iter() {
-                assert!(kv_store.set(key.clone(), value.clone()).is_ok());
+                assert!(rt.block_on(kv_store.set(key.clone(), value.clone())).is_ok());
             }
         });
     });
@@ -59,11 +61,12 @@ fn kvs_write(c: &mut Criterion) {
 
 fn sled_write(c: &mut Criterion) {
     let mut state = None;
+    let rt = Runtime::new().unwrap();
 
     c.bench_function("sled_write", move |b| {
         let (_temp_dir, kv_store, key_values) = state.get_or_insert_with(|| {
             let temp_dir = TempDir::new().unwrap();
-            let kv_store = SledKvsEngine::open(temp_dir.path()).unwrap();
+            let kv_store = SledKvsEngine::<SharedQueueThreadPool>::open(temp_dir.path(), num_cpus::get() as u32).unwrap();
 
             let mut rng = rand::thread_rng();
 
@@ -82,7 +85,7 @@ fn sled_write(c: &mut Criterion) {
 
         b.iter(|| {
             for (key, value) in key_values.iter() {
-                assert!(kv_store.set(key.clone(), value.clone()).is_ok());
+                assert!(rt.block_on(kv_store.set(key.clone(), value.clone())).is_ok());
             }
         });
     });
@@ -90,11 +93,12 @@ fn sled_write(c: &mut Criterion) {
 
 fn kvs_read(c: &mut Criterion) {
     let mut state = None;
+    let rt = Runtime::new().unwrap();
 
     c.bench_function("kvs_read", move |b| {
         let (_temp_dir, kv_store, key_accesses) = state.get_or_insert_with(|| {
             let temp_dir = TempDir::new().unwrap();
-            let kv_store = KvStore::open(temp_dir.path()).unwrap();
+            let kv_store = KvStore::<SharedQueueThreadPool>::open(temp_dir.path(), num_cpus::get() as u32).unwrap();
 
             let mut rng = rand::thread_rng();
 
@@ -105,7 +109,7 @@ fn kvs_read(c: &mut Criterion) {
                     let key: String = (0..key_length).map(|_| rng.r#gen::<char>()).collect();
                     let val: String = (0..val_length).map(|_| rng.r#gen::<char>()).collect();
 
-                    kv_store.set(key.clone(), val).unwrap();
+                    rt.block_on(kv_store.set(key.clone(), val)).unwrap();
 
                     key
                 })
@@ -120,7 +124,7 @@ fn kvs_read(c: &mut Criterion) {
 
         b.iter(|| {
             for key in key_accesses.iter() {
-                assert!(kv_store.get(key.clone()).unwrap().is_some());
+                assert!(rt.block_on(kv_store.get(key.clone())).unwrap().is_some());
             }
         });
     });
@@ -128,11 +132,12 @@ fn kvs_read(c: &mut Criterion) {
 
 fn sled_read(c: &mut Criterion) {
     let mut state = None;
+    let rt = Runtime::new().unwrap();
 
     c.bench_function("sled_read", move |b| {
         let (_temp_dir, sled_store, key_accesses) = state.get_or_insert_with(|| {
             let temp_dir = TempDir::new().unwrap();
-            let sled_store = SledKvsEngine::open(temp_dir.path()).unwrap();
+            let sled_store = SledKvsEngine::<SharedQueueThreadPool>::open(temp_dir.path(), num_cpus::get() as u32).unwrap();
 
             let mut rng = rand::thread_rng();
 
@@ -143,7 +148,7 @@ fn sled_read(c: &mut Criterion) {
                     let key: String = (0..key_length).map(|_| rng.r#gen::<char>()).collect();
                     let val: String = (0..val_length).map(|_| rng.r#gen::<char>()).collect();
 
-                    sled_store.set(key.clone(), val).unwrap();
+                    rt.block_on(sled_store.set(key.clone(), val)).unwrap();
 
                     key
                 })
@@ -158,7 +163,7 @@ fn sled_read(c: &mut Criterion) {
 
         b.iter(|| {
             for key in key_accesses.iter() {
-                assert!(sled_store.get(key.clone()).unwrap().is_some());
+                assert!(rt.block_on(sled_store.get(key.clone())).unwrap().is_some());
             }
         });
     });
@@ -170,16 +175,16 @@ fn write_queued_kvstore(c: &mut Criterion) {
         |b, &num_threads| {
             // --- setup: not measured ---
             let temp_dir = TempDir::new().unwrap();
-            let engine = KvStore::open(temp_dir.path()).unwrap();
+            let engine = KvStore::<SharedQueueThreadPool>::open(temp_dir.path(), num_threads as u32).unwrap();
             let port = PORT.fetch_add(1, Ordering::Relaxed);
             let addr = format!("127.0.0.1:{}", port);
-            let server_pool = SharedQueueThreadPool::new(num_threads as u32).unwrap();
             let logger = Logger::root(Discard, o!());
-            let server = KvsServer::new(addr.clone(), engine, logger, server_pool);
+            let server = KvsServer::new(addr.clone(), engine, logger);
 
             let shutdown_handle = server.shutdown_handle();
 
-            let server_thread = thread::spawn(move || server.request_loop().unwrap());
+            let rt = Runtime::new().unwrap();
+            let server_task = rt.spawn(async move { server.request_loop().await.unwrap() });
             thread::sleep(Duration::from_millis(100));
 
             let keys: Vec<String> = (0..1000).map(|i| format!("key{:08}", i)).collect();
@@ -193,9 +198,10 @@ fn write_queued_kvstore(c: &mut Criterion) {
                     let errors = Arc::clone(&errors);
                     let key = key.clone();
                     let addr = addr.clone();
+                    let handle = rt.handle().clone();
                     client_pool.spawn(move || {
                         let client = KvsClient::new(addr);
-                        if let Err(e) = client.set(key, "value".to_string()) {
+                        if let Err(e) = handle.block_on(client.set(key, "value".to_string())) {
                             if errors.fetch_add(1, Ordering::Relaxed) == 0 {
                                 eprintln!("set failed: {}", e);
                             }
@@ -209,7 +215,7 @@ fn write_queued_kvstore(c: &mut Criterion) {
             });
 
             shutdown_handle.shutdown_server().unwrap();
-            server_thread.join().unwrap();
+            rt.block_on(server_task).unwrap();
         },
         thread_counts(),
     );
@@ -220,16 +226,16 @@ fn read_queued_kvstore(c: &mut Criterion) {
         "read_queued_kvstore",
         |b, &num_threads| {
             let temp_dir = TempDir::new().unwrap();
-            let engine = KvStore::open(temp_dir.path()).unwrap();
+            let engine = KvStore::<SharedQueueThreadPool>::open(temp_dir.path(), num_threads as u32).unwrap();
             let port = PORT.fetch_add(1, Ordering::Relaxed);
             let addr = format!("127.0.0.1:{}", port);
-            let server_pool = SharedQueueThreadPool::new(num_threads as u32).unwrap();
             let logger = Logger::root(Discard, o!());
-            let server = KvsServer::new(addr.clone(), engine, logger, server_pool);
+            let server = KvsServer::new(addr.clone(), engine, logger);
 
             let shutdown_handle = server.shutdown_handle();
 
-            let server_thread = thread::spawn(move || server.request_loop().unwrap());
+            let rt = Runtime::new().unwrap();
+            let server_task = rt.spawn(async move { server.request_loop().await.unwrap() });
             thread::sleep(Duration::from_millis(100));
 
             let keys: Vec<String> = (0..1000).map(|i| format!("key{:08}", i)).collect();
@@ -238,7 +244,7 @@ fn read_queued_kvstore(c: &mut Criterion) {
 
             let setup_client = KvsClient::new(addr.clone());
             for key in &keys {
-                setup_client.set(key.clone(), "value".to_string()).unwrap();
+                rt.block_on(setup_client.set(key.clone(), "value".to_string())).unwrap();
             }
 
             b.iter(|| {
@@ -248,9 +254,10 @@ fn read_queued_kvstore(c: &mut Criterion) {
                     let errors = Arc::clone(&errors);
                     let key = key.clone();
                     let addr = addr.clone();
+                    let handle = rt.handle().clone();
                     client_pool.spawn(move || {
                         let client = KvsClient::new(addr);
-                        match client.get(key) {
+                        match handle.block_on(client.get(key)) {
                             Ok(Some(ref value)) if value == "value" => {}
                             other => {
                                 if errors.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -267,7 +274,7 @@ fn read_queued_kvstore(c: &mut Criterion) {
             });
 
             shutdown_handle.shutdown_server().unwrap();
-            server_thread.join().unwrap();
+            rt.block_on(server_task).unwrap();
         },
         thread_counts(),
     );
@@ -278,16 +285,16 @@ fn write_rayon_kvstore(c: &mut Criterion) {
         "write_rayon_kvstore",
         |b, &num_threads| {
             let temp_dir = TempDir::new().unwrap();
-            let engine = KvStore::open(temp_dir.path()).unwrap();
+            let engine = KvStore::<RayonThreadPool>::open(temp_dir.path(), num_threads as u32).unwrap();
             let port = PORT.fetch_add(1, Ordering::Relaxed);
             let addr = format!("127.0.0.1:{}", port);
-            let server_pool = RayonThreadPool::new(num_threads as u32).unwrap();
             let logger = Logger::root(Discard, o!());
-            let server = KvsServer::new(addr.clone(), engine, logger, server_pool);
+            let server = KvsServer::new(addr.clone(), engine, logger);
 
             let shutdown_handle = server.shutdown_handle();
 
-            let server_thread = thread::spawn(move || server.request_loop().unwrap());
+            let rt = Runtime::new().unwrap();
+            let server_task = rt.spawn(async move { server.request_loop().await.unwrap() });
             thread::sleep(Duration::from_millis(100));
 
             let keys: Vec<String> = (0..1000).map(|i| format!("key{:08}", i)).collect();
@@ -301,9 +308,10 @@ fn write_rayon_kvstore(c: &mut Criterion) {
                     let errors = Arc::clone(&errors);
                     let key = key.clone();
                     let addr = addr.clone();
+                    let handle = rt.handle().clone();
                     client_pool.spawn(move || {
                         let client = KvsClient::new(addr);
-                        if let Err(e) = client.set(key, "value".to_string()) {
+                        if let Err(e) = handle.block_on(client.set(key, "value".to_string())) {
                             if errors.fetch_add(1, Ordering::Relaxed) == 0 {
                                 eprintln!("set failed: {}", e);
                             }
@@ -317,7 +325,7 @@ fn write_rayon_kvstore(c: &mut Criterion) {
             });
 
             shutdown_handle.shutdown_server().unwrap();
-            server_thread.join().unwrap();
+            rt.block_on(server_task).unwrap();
         },
         thread_counts(),
     );
@@ -328,16 +336,16 @@ fn read_rayon_kvstore(c: &mut Criterion) {
         "read_rayon_kvstore",
         |b, &num_threads| {
             let temp_dir = TempDir::new().unwrap();
-            let engine = KvStore::open(temp_dir.path()).unwrap();
+            let engine = KvStore::<RayonThreadPool>::open(temp_dir.path(), num_threads as u32).unwrap();
             let port = PORT.fetch_add(1, Ordering::Relaxed);
             let addr = format!("127.0.0.1:{}", port);
-            let server_pool = RayonThreadPool::new(num_threads as u32).unwrap();
             let logger = Logger::root(Discard, o!());
-            let server = KvsServer::new(addr.clone(), engine, logger, server_pool);
+            let server = KvsServer::new(addr.clone(), engine, logger);
 
             let shutdown_handle = server.shutdown_handle();
 
-            let server_thread = thread::spawn(move || server.request_loop().unwrap());
+            let rt = Runtime::new().unwrap();
+            let server_task = rt.spawn(async move { server.request_loop().await.unwrap() });
             thread::sleep(Duration::from_millis(100));
 
             let keys: Vec<String> = (0..1000).map(|i| format!("key{:08}", i)).collect();
@@ -346,7 +354,7 @@ fn read_rayon_kvstore(c: &mut Criterion) {
 
             let setup_client = KvsClient::new(addr.clone());
             for key in &keys {
-                setup_client.set(key.clone(), "value".to_string()).unwrap();
+                rt.block_on(setup_client.set(key.clone(), "value".to_string())).unwrap();
             }
 
             b.iter(|| {
@@ -356,9 +364,10 @@ fn read_rayon_kvstore(c: &mut Criterion) {
                     let errors = Arc::clone(&errors);
                     let key = key.clone();
                     let addr = addr.clone();
+                    let handle = rt.handle().clone();
                     client_pool.spawn(move || {
                         let client = KvsClient::new(addr);
-                        match client.get(key) {
+                        match handle.block_on(client.get(key)) {
                             Ok(Some(ref value)) if value == "value" => {}
                             other => {
                                 if errors.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -375,7 +384,7 @@ fn read_rayon_kvstore(c: &mut Criterion) {
             });
 
             shutdown_handle.shutdown_server().unwrap();
-            server_thread.join().unwrap();
+            rt.block_on(server_task).unwrap();
         },
         thread_counts(),
     );
@@ -386,16 +395,16 @@ fn write_rayon_sledkvengine(c: &mut Criterion) {
         "write_rayon_sledkvengine",
         |b, &num_threads| {
             let temp_dir = TempDir::new().unwrap();
-            let engine = SledKvsEngine::open(temp_dir.path()).unwrap();
+            let engine = SledKvsEngine::<RayonThreadPool>::open(temp_dir.path(), num_threads as u32).unwrap();
             let port = PORT.fetch_add(1, Ordering::Relaxed);
             let addr = format!("127.0.0.1:{}", port);
-            let server_pool = RayonThreadPool::new(num_threads as u32).unwrap();
             let logger = Logger::root(Discard, o!());
-            let server = KvsServer::new(addr.clone(), engine, logger, server_pool);
+            let server = KvsServer::new(addr.clone(), engine, logger);
 
             let shutdown_handle = server.shutdown_handle();
 
-            let server_thread = thread::spawn(move || server.request_loop().unwrap());
+            let rt = Runtime::new().unwrap();
+            let server_task = rt.spawn(async move { server.request_loop().await.unwrap() });
             thread::sleep(Duration::from_millis(100));
 
             let keys: Vec<String> = (0..1000).map(|i| format!("key{:08}", i)).collect();
@@ -409,9 +418,10 @@ fn write_rayon_sledkvengine(c: &mut Criterion) {
                     let errors = Arc::clone(&errors);
                     let key = key.clone();
                     let addr = addr.clone();
+                    let handle = rt.handle().clone();
                     client_pool.spawn(move || {
                         let client = KvsClient::new(addr);
-                        if let Err(e) = client.set(key, "value".to_string()) {
+                        if let Err(e) = handle.block_on(client.set(key, "value".to_string())) {
                             if errors.fetch_add(1, Ordering::Relaxed) == 0 {
                                 eprintln!("set failed: {}", e);
                             }
@@ -425,7 +435,7 @@ fn write_rayon_sledkvengine(c: &mut Criterion) {
             });
 
             shutdown_handle.shutdown_server().unwrap();
-            server_thread.join().unwrap();
+            rt.block_on(server_task).unwrap();
         },
         thread_counts(),
     );
@@ -436,16 +446,16 @@ fn read_rayon_sledkvengine(c: &mut Criterion) {
         "read_rayon_sledkvengine",
         |b, &num_threads| {
             let temp_dir = TempDir::new().unwrap();
-            let engine = SledKvsEngine::open(temp_dir.path()).unwrap();
+            let engine = SledKvsEngine::<RayonThreadPool>::open(temp_dir.path(), num_threads as u32).unwrap();
             let port = PORT.fetch_add(1, Ordering::Relaxed);
             let addr = format!("127.0.0.1:{}", port);
-            let server_pool = RayonThreadPool::new(num_threads as u32).unwrap();
             let logger = Logger::root(Discard, o!());
-            let server = KvsServer::new(addr.clone(), engine, logger, server_pool);
+            let server = KvsServer::new(addr.clone(), engine, logger);
 
             let shutdown_handle = server.shutdown_handle();
 
-            let server_thread = thread::spawn(move || server.request_loop().unwrap());
+            let rt = Runtime::new().unwrap();
+            let server_task = rt.spawn(async move { server.request_loop().await.unwrap() });
             thread::sleep(Duration::from_millis(100));
 
             let keys: Vec<String> = (0..1000).map(|i| format!("key{:08}", i)).collect();
@@ -454,7 +464,7 @@ fn read_rayon_sledkvengine(c: &mut Criterion) {
 
             let setup_client = KvsClient::new(addr.clone());
             for key in &keys {
-                setup_client.set(key.clone(), "value".to_string()).unwrap();
+                rt.block_on(setup_client.set(key.clone(), "value".to_string())).unwrap();
             }
 
             b.iter(|| {
@@ -464,9 +474,10 @@ fn read_rayon_sledkvengine(c: &mut Criterion) {
                     let errors = Arc::clone(&errors);
                     let key = key.clone();
                     let addr = addr.clone();
+                    let handle = rt.handle().clone();
                     client_pool.spawn(move || {
                         let client = KvsClient::new(addr);
-                        match client.get(key) {
+                        match handle.block_on(client.get(key)) {
                             Ok(Some(ref value)) if value == "value" => {}
                             other => {
                                 if errors.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -483,13 +494,18 @@ fn read_rayon_sledkvengine(c: &mut Criterion) {
             });
 
             shutdown_handle.shutdown_server().unwrap();
-            server_thread.join().unwrap();
+            rt.block_on(server_task).unwrap();
         },
         thread_counts(),
     );
 }
 
-criterion_group!(benches, kvs_write, sled_write, kvs_read, sled_read);
+criterion_group! {
+    name = benches;
+    // default 100 samples = 5050+ iterations; kvs_read takes hours with ~100KB keys/values
+    config = Criterion::default().sample_size(10);
+    targets = kvs_write, sled_write, kvs_read, sled_read
+}
 
 criterion_group! {
     name = server_benches;

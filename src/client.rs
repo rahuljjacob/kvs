@@ -1,6 +1,6 @@
 use crate::shared::{CommandSerialized, Get, Response, Result, Rm, Set};
 use failure::err_msg;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 pub struct KvsClient {
@@ -63,6 +63,8 @@ impl KvsClient {
             ));
         }
 
+        // wait for the server to close first, so TIME_WAIT lands on the server, not our ephemeral port
+        reader.read_to_end(&mut Vec::new()).await?;
         Ok(serde_json::from_str(&line)?)
     }
 }

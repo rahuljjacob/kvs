@@ -1,5 +1,6 @@
 use crate::engines::KvsEngine;
 pub use crate::shared::{Result, Rm, Set, WriteCommand};
+use crate::thread_pool::ThreadPool;
 use crossbeam_skiplist::SkipMap;
 use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::{
     io::{BufReader, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+use tokio::sync::oneshot;
 
 const COMPACTION_THRESHOLD: u64 = 50;
 const THRESHOLD: u64 = 1 * 1024 * 1024; // 1 MB
@@ -20,10 +22,11 @@ pub struct SharedKvStore {
 }
 
 #[derive(Clone)]
-pub struct KvStore {
+pub struct KvStore<P: ThreadPool> {
     store: Arc<Mutex<SharedKvStore>>,
     index: Arc<SkipMap<String, CommandPos>>,
     path: Arc<PathBuf>,
+    pool: P,
 }
 
 pub struct BufWriterWithPos<W: Write> {
@@ -39,8 +42,22 @@ pub struct CommandPos {
     generation: u64,
 }
 
-impl KvsEngine for KvStore {
-    fn get(&self, key: String) -> Result<Option<String>> {
+impl<P: ThreadPool> KvsEngine for KvStore<P> {
+    fn get(&self, key: String) -> impl Future<Output = Result<Option<String>>> + Send {
+        self.on_pool(move |s| s.sync_get(key))
+    }
+
+    fn set(&self, key: String, value: String) -> impl Future<Output = Result<()>> + Send {
+        self.on_pool(move |s| s.sync_set(key, value))
+    }
+
+    fn remove(&self, key: String) -> impl Future<Output = Result<()>> + Send {
+        self.on_pool(move |s| s.sync_remove(key))
+    }
+}
+
+impl<P: ThreadPool> KvStore<P> {
+    fn sync_get(&self, key: String) -> Result<Option<String>> {
         let Some(command) = self.index.get(&key) else {
             return Ok(None);
         };
@@ -77,7 +94,7 @@ impl KvsEngine for KvStore {
     }
 
     // Serialize key and value using Serde and write to file
-    fn set(&self, key: String, value: String) -> Result<()> {
+    fn sync_set(&self, key: String, value: String) -> Result<()> {
         let mut kv_store = self.store.lock().unwrap();
 
         let set_op = WriteCommand::Set(Set {
@@ -117,7 +134,7 @@ impl KvsEngine for KvStore {
     }
 
     // Serialize key and write
-    fn remove(&self, key: String) -> Result<()> {
+    fn sync_remove(&self, key: String) -> Result<()> {
         let mut kv_store = self.store.lock().unwrap();
         if let Some(old_value) = self.index.get(&key) {
             kv_store.fragmentation = kv_store.fragmentation + old_value.value().len;
@@ -243,8 +260,8 @@ impl<W: Write> Write for BufWriterWithPos<W> {
     }
 }
 
-impl KvStore {
-    pub fn open(temp_path: impl Into<PathBuf>) -> Result<KvStore> {
+impl<P: ThreadPool> KvStore<P> {
+    pub fn open(temp_path: impl Into<PathBuf>, threads: u32) -> Result<KvStore<P>> {
         let path: PathBuf = temp_path.into();
         let index: SkipMap<String, CommandPos> = SkipMap::new();
         let mut fragmentation = 0;
@@ -320,7 +337,26 @@ impl KvStore {
             index: Arc::new(index),
             store: Arc::new(Mutex::new(kv_store)),
             path: Arc::new(path),
+            pool: P::new(threads)?,
         })
+    }
+}
+
+impl<P: ThreadPool> KvStore<P> {
+    fn on_pool<T, F>(&self, job: F) -> impl Future<Output = Result<T>> + Send
+    where
+        T: Send + 'static,
+        F: FnOnce(KvStore<P>) -> Result<T> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let store = self.clone();
+        self.pool.spawn(move || {
+            let _ = tx.send(job(store));
+        });
+        async move {
+            rx.await
+                .map_err(|_| failure::format_err!("Threadpool job panicked"))?
+        }
     }
 }
 
